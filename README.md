@@ -82,6 +82,50 @@ Every node works from the same shared notebook, so nodes don't have to message e
 
 Review saves its comment in the state, and Write reads it before trying again. A limit of 2 rewrites stops the loop from running forever and using up tokens.
 
+## Retries
+
+Not every LangGraph project needs a loop. Add one only when you can check the result and trying again could make it better.
+
+| Type | Why it repeats | Example | How to add it |
+|---|---|---|---|
+| **Rewrite loop** | The step worked, but the result was weak | Review says the intro is unclear | A conditional edge |
+| **Error retry** | The step failed | The model's API timed out | LangGraph's built-in retry policy on a node |
+
+### Which projects need a loop?
+
+**Usually no loop:**
+
+- routing a support message
+- searching several sources in parallel
+- waiting for human approval
+
+**Loop:**
+
+- write and review
+- code and test
+- agents that keep choosing tools
+
+### How to pick the limit
+
+- **Always set one.** Review may never approve, and each round costs time and money.
+- **Test it.** Run a mix of real topics with a high limit, see where quality stops improving, and set the limit there.
+- **2 is a starting guess.** This project hasn't tested that number yet.
+- **Decide what happens at the limit.** Here the run ends with `approved = False`, so the draft should be marked as needing a human look.
+
+### Adding an error retry
+
+This is for later, when a real model is connected.
+
+```python
+from langgraph.types import RetryPolicy
+
+graph.add_node(
+    "write_draft",
+    write_draft,
+    retry_policy=RetryPolicy(max_attempts=3),  # 3 tries in total, including the first
+)
+```
+
 ## What to save, and what not to
 
 When a node returns a new value, LangGraph **replaces** the old one. To keep the history, you tell it to **add** instead. That rule is called a reducer.
