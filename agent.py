@@ -26,7 +26,9 @@ strong_model = ChatAnthropic(model="claude-sonnet-5-6", max_tokens=16000)  # rev
 
 class Review(BaseModel):
     approved: bool = Field(description="True only if every check is met")
-    feedback: str = Field(description="If rejecting: each exact problem and where it is. If approving: 'Looks good'")
+    feedback: str = Field(description="If a check fails: each exact problem and where it is. If all are met: 'Looks good'")
+    serious_issues: list[str] = Field(description="Important problems, each quoting the exact sentence and saying what is wrong. Empty if none")
+    suggestions: list[str] = Field(description="Smaller improvements that never cause a rejection. Empty if none")
 
 
 # The reviewer always answers in the Review shape, not free text
@@ -39,6 +41,7 @@ class State(TypedDict):
     draft: str
     feedback: Annotated[list[str], add]
     human_notes: Annotated[list[str], add]  # only your comments
+    suggestions: list[str]  # replaced by each review
     rewrites: int
     approved: bool
 
@@ -120,6 +123,14 @@ def review_draft(state: State):
         "6. The person's notes, if there are any, were followed\n\n"
         f"{notes_text(state)}"
         f"This draft has {word_count} words.\n\n"
+        "Is anything else important wrong, even if no rule covers it?\n"
+        "- serious_issues: only claims that look wrong or unsupported, contradictions, "
+        "sentences that make no sense, or a missing point the reader needs. Quote the exact sentence and say what is wrong. "
+        "For a missing point, quote the sentence it should follow.\n"
+        "- suggestions: smaller improvements. These must never cause a rejection. "
+        "A weak or vague example belongs here. Don't count it as filler.\n"
+        "- If the person's notes asked for something, it is never a serious issue. Use suggestions instead.\n\n"
+        "Set approved and feedback from the checklist only. Put each problem in one place, don't repeat it.\n"
         "Approve if every check is met. Don't reject for small matters of taste.\n"
         "If you reject, name the exact problem and where it is, so the writer can fix it.\n\n"
         f"Topic: {state['topic']}\n\n"
@@ -127,8 +138,17 @@ def review_draft(state: State):
         f"Draft:\n{state['draft']}"
     )
     review = reviewer.invoke(prompt)
-    print(f"Review: approved={review.approved} | {review.feedback}")
-    return {"feedback": [review.feedback], "approved": review.approved}
+    approved = review.approved
+    feedback = review.feedback
+    if review.serious_issues:  # Python decides here, not the model
+        issues = "\n".join(f"- {issue}" for issue in review.serious_issues)
+        if approved:
+            feedback = "The checklist is met, but there are serious issues."
+        approved = False
+        feedback = f"{feedback}\nSerious issues to fix:\n{issues}"
+
+    print(f"Review: approved={approved} | {feedback}")
+    return {"feedback": [feedback], "approved": approved, "suggestions": review.suggestions}
 
 
 def after_review(state: State):
@@ -143,6 +163,7 @@ def human_review(state: State):
         "draft": state["draft"],
         "ai_approved": state["approved"],
         "ai_feedback": state["feedback"][-1],
+        "suggestions": state["suggestions"],
     })
     if answer.lower() in APPROVE_WORDS:
         return {"approved": True}
@@ -196,6 +217,10 @@ while "__interrupt__" in result:  # paused at human_review
     if not review["ai_approved"]:
         print("The AI did not approve this draft, and the rewrite limit was reached.")
     print(f"AI feedback: {review['ai_feedback']}")
+    if review["suggestions"]:
+        print("Suggestions (optional):")
+        for suggestion in review["suggestions"]:
+            print(f"- {suggestion}")
     answer = ask("\nType approve, quit, or your feedback on one line: ")
     if answer.lower() == "quit":
         print("\nStopped. Nothing was saved.")
