@@ -18,12 +18,14 @@ RULES = """1. The first paragraph says clearly what the topic is
 4. Plain words, no hype or filler
 5. About 400 words"""
 
+APPROVE_WORDS = ["approve", "approved", "yes", "ok"]
+
 model = ChatAnthropic(model="claude-haiku-5-5", max_tokens=16000)
 strong_model = ChatAnthropic(model="claude-sonnet-5-6", max_tokens=16000)  # reviews, and the last rewrite
 
 
 class Review(BaseModel):
-    approved: bool = Field(description="True only if all five checks are met")
+    approved: bool = Field(description="True only if every check is met")
     feedback: str = Field(description="If rejecting: each exact problem and where it is. If approving: 'Looks good'")
 
 
@@ -36,8 +38,20 @@ class State(TypedDict):
     outline: str
     draft: str
     feedback: Annotated[list[str], add]
+    human_notes: Annotated[list[str], add]  # only your comments
     rewrites: int
     approved: bool
+
+
+def notes_text(state: State):
+    if not state["human_notes"]:
+        return ""
+    notes = "\n".join(f"- {note}" for note in state["human_notes"])
+    return (
+        f"The person's notes, oldest first:\n{notes}\n"
+        "The person's notes come first. If they conflict with the rules, follow the notes. "
+        "If two notes disagree, follow the latest one.\n\n"
+    )
 
 
 def make_outline(state: State):
@@ -73,6 +87,7 @@ def write_draft(state: State):
                 "Fix this draft using the feedback. Keep what works, don't start over.\n\n"
                 f"Feedback: {state['feedback'][-1]}\n\n"
                 f"Rules:\n{RULES}\n\n"
+                f"{notes_text(state)}"
                 f"Outline:\n{state['outline']}\n\n"
                 f"Draft:\n{state['draft']}\n\n"
                 "Return only the article."
@@ -82,8 +97,9 @@ def write_draft(state: State):
             all_feedback = "\n".join(f"- {comment}" for comment in state["feedback"])
             prompt = (
                 "Earlier rewrites of this draft were not approved. "
-                "Fix it using all the feedback. If comments disagree, follow the latest one.\n\n"
+                "Fix it using all the feedback.\n\n"
                 f"Rules:\n{RULES}\n\n"
+                f"{notes_text(state)}"
                 f"Topic: {state['topic']}\n\n"
                 f"Outline:\n{state['outline']}\n\n"
                 f"All feedback, oldest first:\n{all_feedback}\n\n"
@@ -100,9 +116,11 @@ def review_draft(state: State):
     word_count = len(state["draft"].split())  # plain code counts better than a model
     prompt = (
         "Review this article draft against the checklist.\n\n"
-        f"Checklist:\n{RULES}\n\n"
+        f"Checklist:\n{RULES}\n"
+        "6. The person's notes, if there are any, were followed\n\n"
+        f"{notes_text(state)}"
         f"This draft has {word_count} words.\n\n"
-        "Approve if all five are met. Don't reject for small matters of taste.\n"
+        "Approve if every check is met. Don't reject for small matters of taste.\n"
         "If you reject, name the exact problem and where it is, so the writer can fix it.\n\n"
         f"Topic: {state['topic']}\n\n"
         f"Outline:\n{state['outline']}\n\n"
@@ -126,9 +144,9 @@ def human_review(state: State):
         "ai_approved": state["approved"],
         "ai_feedback": state["feedback"][-1],
     })
-    if answer.lower() == "approve":
+    if answer.lower() in APPROVE_WORDS:
         return {"approved": True}
-    return {"feedback": [answer], "approved": False}
+    return {"feedback": [answer], "human_notes": [answer], "approved": False}
 
 
 def after_human(state: State):
@@ -178,10 +196,13 @@ while "__interrupt__" in result:  # paused at human_review
     if not review["ai_approved"]:
         print("The AI did not approve this draft, and the rewrite limit was reached.")
     print(f"AI feedback: {review['ai_feedback']}")
-    answer = ask("\nType approve, or your feedback on one line: ")
+    answer = ask("\nType approve, quit, or your feedback on one line: ")
+    if answer.lower() == "quit":
+        print("\nStopped. Nothing was saved.")
+        raise SystemExit
     result = app.invoke(Command(resume=answer), config)
 
-# The loop only ends after you approve
+# We only get here after you approve
 with open("article.md", "w", encoding="utf-8") as file:
     file.write(result["draft"])
 print("\nApproved. Saved to article.md")
