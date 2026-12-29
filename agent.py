@@ -2,12 +2,21 @@ from typing import Annotated, TypedDict
 from operator import add
 from dotenv import load_dotenv
 from langchain_anthropic import ChatAnthropic
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import StateGraph, START, END
+from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field
 
 load_dotenv()  # reads ANTHROPIC_API_KEY from .env
 
 MAX_REWRITES = 3
+
+# Shared by the writer and the reviewer
+RULES = """1. The first paragraph says clearly what the topic is
+2. It covers every section in the outline
+3. No repeated points
+4. Plain words, no hype or filler
+5. About 400 words"""
 
 model = ChatAnthropic(model="claude-haiku-5-5", max_tokens=16000)
 strong_model = ChatAnthropic(model="claude-sonnet-5-6", max_tokens=16000)  # reviews, and the last rewrite
@@ -32,6 +41,10 @@ class State(TypedDict):
 
 
 def make_outline(state: State):
+    if state["outline"]:  # You gave one, so no AI call
+        print("Outline: using yours")
+        return {"outline": state["outline"]}
+
     prompt = (
         f"Write a short outline for an article about: {state['topic']}\n"
         "Use 3 to 5 sections. For each one, give a heading and one line on what it covers.\n"
@@ -47,8 +60,9 @@ def write_draft(state: State):
         rewrites = 0
         writer = model
         prompt = (
-            f"Write an article of about 400 words on: {state['topic']}\n\n"
-            f"Follow this outline:\n{state['outline']}\n\n"
+            f"Write an article on: {state['topic']}\n\n"
+            f"Outline:\n{state['outline']}\n\n"
+            f"Rules:\n{RULES}\n\n"
             "Return only the article."
         )
     else:  # Review sent it back, so this is a rewrite
@@ -56,18 +70,20 @@ def write_draft(state: State):
         if rewrites < MAX_REWRITES:
             writer = model
             prompt = (
-                "Fix this draft using the feedback. Keep what works, don't start over. "
-                "Keep it to about 400 words.\n\n"
+                "Fix this draft using the feedback. Keep what works, don't start over.\n\n"
                 f"Feedback: {state['feedback'][-1]}\n\n"
+                f"Rules:\n{RULES}\n\n"
+                f"Outline:\n{state['outline']}\n\n"
                 f"Draft:\n{state['draft']}\n\n"
                 "Return only the article."
             )
-        else:  # Last try: stronger model, and all the feedback so far
+        else:  # Rewrite 3 and later: stronger model, and all the feedback so far
             writer = strong_model
             all_feedback = "\n".join(f"- {comment}" for comment in state["feedback"])
             prompt = (
                 "Earlier rewrites of this draft were not approved. "
-                "Fix it using all the feedback. Keep it to about 400 words.\n\n"
+                "Fix it using all the feedback. If comments disagree, follow the latest one.\n\n"
+                f"Rules:\n{RULES}\n\n"
                 f"Topic: {state['topic']}\n\n"
                 f"Outline:\n{state['outline']}\n\n"
                 f"All feedback, oldest first:\n{all_feedback}\n\n"
@@ -84,12 +100,8 @@ def review_draft(state: State):
     word_count = len(state["draft"].split())  # plain code counts better than a model
     prompt = (
         "Review this article draft against the checklist.\n\n"
-        "Checklist:\n"
-        "1. The first paragraph says clearly what the topic is\n"
-        "2. It covers every section in the outline\n"
-        "3. No repeated points\n"
-        "4. Plain words, no hype or filler\n"
-        f"5. About 400 words (this draft has {word_count})\n\n"
+        f"Checklist:\n{RULES}\n\n"
+        f"This draft has {word_count} words.\n\n"
         "Approve if all five are met. Don't reject for small matters of taste.\n"
         "If you reject, name the exact problem and where it is, so the writer can fix it.\n\n"
         f"Topic: {state['topic']}\n\n"
@@ -103,6 +115,24 @@ def review_draft(state: State):
 
 def after_review(state: State):
     if state["approved"] or state["rewrites"] >= MAX_REWRITES:
+        return "human_review"
+    return "write_draft"
+
+
+def human_review(state: State):
+    # The graph pauses here. What you type comes back as the answer.
+    answer = interrupt({
+        "draft": state["draft"],
+        "ai_approved": state["approved"],
+        "ai_feedback": state["feedback"][-1],
+    })
+    if answer.lower() == "approve":
+        return {"approved": True}
+    return {"feedback": [answer], "approved": False}
+
+
+def after_human(state: State):
+    if state["approved"]:
         return END
     return "write_draft"
 
@@ -112,23 +142,46 @@ graph = StateGraph(State)
 graph.add_node("make_outline", make_outline)
 graph.add_node("write_draft", write_draft)
 graph.add_node("review_draft", review_draft)
+graph.add_node("human_review", human_review)
 
 graph.add_edge(START, "make_outline")
 graph.add_edge("make_outline", "write_draft")
 graph.add_edge("write_draft", "review_draft")
-graph.add_conditional_edges("review_draft", after_review, ["write_draft", END])
+graph.add_conditional_edges("review_draft", after_review, ["write_draft", "human_review"])
+graph.add_conditional_edges("human_review", after_human, ["write_draft", END])
 
-app = graph.compile()
-start = {"topic": "What is LangGraph", "rewrites": 0}
+# The checkpointer saves the state, so the graph can pause and pick up again
+app = graph.compile(checkpointer=InMemorySaver())
+config = {"configurable": {"thread_id": "article-1"}}  # which saved run to continue
 
-final = app.invoke(start)  # runs the whole graph and returns the final state
 
-if final["approved"]:
-    print(f"\nFINAL ARTICLE\n\n{final['draft']}")
-    with open("article.md", "w", encoding="utf-8") as file:
-        file.write(final["draft"])
-    print("\nSaved to article.md")
-else:
-    print("\nNEEDS A HUMAN LOOK: not approved after the last rewrite")
-    print(f"Last feedback: {final['feedback'][-1]}")
-    print(f"Draft:\n{final['draft']}")
+def ask(question):
+    answer = ""
+    while not answer:  # ask again if you just press Enter
+        answer = input(question).strip()
+    return answer
+
+
+topic = ask("Topic: ")
+
+print("Paste your outline, then type done on its own line. To skip, just type done.")
+lines = []
+while (line := input()).strip().lower() != "done":
+    lines.append(line)
+outline = "\n".join(lines).strip()
+
+result = app.invoke({"topic": topic, "outline": outline, "rewrites": 0}, config)
+
+while "__interrupt__" in result:  # paused at human_review
+    review = result["__interrupt__"][0].value
+    print(f"\nDRAFT\n\n{review['draft']}\n")
+    if not review["ai_approved"]:
+        print("The AI did not approve this draft, and the rewrite limit was reached.")
+    print(f"AI feedback: {review['ai_feedback']}")
+    answer = ask("\nType approve, or your feedback on one line: ")
+    result = app.invoke(Command(resume=answer), config)
+
+# The loop only ends after you approve
+with open("article.md", "w", encoding="utf-8") as file:
+    file.write(result["draft"])
+print("\nApproved. Saved to article.md")
