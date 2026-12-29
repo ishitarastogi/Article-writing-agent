@@ -6,9 +6,10 @@ from langgraph.graph import StateGraph, START, END
 
 load_dotenv()  # reads ANTHROPIC_API_KEY from .env
 
-MAX_REWRITES = 2
+MAX_REWRITES = 3
 
 model = ChatAnthropic(model="claude-haiku-5-5", max_tokens=16000)
+strong_model = ChatAnthropic(model="claude-sonnet-5-6", max_tokens=16000)  # last rewrite only
 
 
 class State(TypedDict):
@@ -31,11 +32,40 @@ def make_outline(state: State):
 
 
 def write_draft(state: State):
-    if state["feedback"]:  # Review sent it back, so this is a rewrite
+    if not state["feedback"]:  # First draft
+        rewrites = 0
+        writer = model
+        prompt = (
+            f"Write an article of about 400 words on: {state['topic']}\n\n"
+            f"Follow this outline:\n{state['outline']}\n\n"
+            "Return only the article."
+        )
+    else:  # Review sent it back, so this is a rewrite
         rewrites = state["rewrites"] + 1
-        latest = state["feedback"][-1]
-        return {"draft": f"Version {rewrites + 1}, fixing: {latest}", "rewrites": rewrites}
-    return {"draft": "Version 1"}
+        if rewrites < MAX_REWRITES:
+            writer = model
+            prompt = (
+                "Fix this draft using the feedback. Keep what works, don't start over.\n\n"
+                f"Feedback: {state['feedback'][-1]}\n\n"
+                f"Draft:\n{state['draft']}\n\n"
+                "Return only the article."
+            )
+        else:  # Last try: stronger model, and all the feedback so far
+            writer = strong_model
+            all_feedback = "\n".join(f"- {comment}" for comment in state["feedback"])
+            prompt = (
+                "Earlier rewrites of this draft were not approved. "
+                "Fix it using all the feedback. Keep it to about 400 words.\n\n"
+                f"Topic: {state['topic']}\n\n"
+                f"Outline:\n{state['outline']}\n\n"
+                f"All feedback, oldest first:\n{all_feedback}\n\n"
+                f"Latest draft:\n{state['draft']}\n\n"
+                "Return only the article."
+            )
+
+    response = writer.invoke(prompt)
+    print(f"Version {rewrites + 1} written by {writer.model}")
+    return {"draft": str(response.text), "rewrites": rewrites}
 
 
 def review_draft(state: State):
@@ -68,3 +98,9 @@ start = {"topic": "What is LangGraph", "rewrites": 0}
 for step in app.stream(start, stream_mode="values"):
     print(step)
     print("---")
+
+# step is now the final state
+if not step["approved"]:
+    print("NEEDS A HUMAN LOOK: not approved after the last rewrite")
+    print(f"Last feedback: {step['feedback'][-1]}")
+    print(f"Draft:\n{step['draft']}")

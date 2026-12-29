@@ -65,7 +65,7 @@ In multi-step jobs, where the next step depends on what just happened.
 
 ```python
 def after_review(state):
-    if state["approved"] or state["rewrites"] >= 2:
+    if state["approved"] or state["rewrites"] >= 3:
         return END
     return "write_draft"
 ```
@@ -80,7 +80,7 @@ Every node works from the same shared notebook, so nodes don't have to message e
 
 <img width="1000" alt="Feedback loop: version 1 is reviewed, sent back, rewritten as version 2 and approved" src="https://github.com/user-attachments/assets/67e0705a-2be9-476c-9f3f-01075698cdb4" />
 
-Review saves its comment in the state, and Write reads it before trying again. A limit of 2 rewrites stops the loop from running forever and using up tokens.
+Review saves its comment in the state, and Write reads it before trying again. A limit of 3 rewrites stops the loop from running forever and using up tokens.
 
 ## Retries
 
@@ -109,7 +109,7 @@ Not every LangGraph project needs a loop. Add one only when you can check the re
 
 - **Always set one.** Review may never approve, and each round costs time and money.
 - **Test it.** Run a mix of real topics with a high limit, see where quality stops improving, and set the limit there.
-- **2 is a starting guess.** This project hasn't tested that number yet.
+- **3 is a starting guess.** This project hasn't tested that number yet.
 - **Decide what happens at the limit.** Here the run ends with `approved = False`, so the draft should be marked as needing a human look.
 
 ### Adding an error retry
