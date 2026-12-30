@@ -4,3 +4,5 @@ python-dotenv==1.2.5
 tavily-python==0.8.5
 rank-bm25==0.2.2
 fastembed==0.9.1
+fastapi==0.162.5
+uvicorn==0.54.0
